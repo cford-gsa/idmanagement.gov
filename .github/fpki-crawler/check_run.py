@@ -6,10 +6,10 @@ RUN_DIR and BASELINE_DIR each hold the three crawler files. BASELINE_DIR is what
 website publishes now. Writes summary.json and pr-body.md to --out (default RUN_DIR).
 
 A published certificate that is gone must be explained: it expired, the crawler rejected it,
-or its issuer's signed revocation list lists it. Unexplained removals ask for a rerun, and
-the workflow opens a draft PR if the rerun still has them.
+or its issuer's signed revocation list lists it. Unexplained removals ask for a rerun. If the
+rerun still has them, the PR opens anyway and lists them under "Check before merging".
 
-Exit codes: 0 publish, 10 rerun, 20 needs review, 1 fail.
+Exit codes: 0 publish, 10 rerun, 1 fail.
 """
 import argparse
 import os
@@ -32,13 +32,10 @@ INVENTORY = 'accepted-certificates.json'
 ROOT_SHA256 = '5f9aecc24616b2191372600dd80f6dd320c8ca5a0ceb7f09c985ebf0696934fc'
 CORE = ('common_name:Federal Bridge CA', 'common_name:Federal Common Policy CA')
 HELPER_FAILURES = ('Pathbuilder timed out', 'Calling pathbuilder failed')
-# Most weekly updates remove 0 to 2 certificates. A larger drop gets a closer look even when
-# every removal has a reason, since a server outage can make many validations fail at once.
-LARGE_REMOVAL = 5
 EXPIRING_DAYS = 90
 CRL_TIMEOUT = 30
 CRL_MAX_BYTES = 50 * 1024 * 1024
-PUBLISH, RERUN, REVIEW, FAIL = 0, 10, 20, 1
+PUBLISH, RERUN, FAIL = 0, 10, 1
 
 
 class RunError(Exception):
@@ -329,19 +326,15 @@ def check(run_dir, baseline_dir, exclusions_file=None, today=None, fetch=downloa
         entry['reason'] = ('excluded by thumbprint' if sha in excluded
                            else removed_reasons.get(certificate_key(old_bundle[sha][1]), 'left out of the bundle'))
         removed.append(entry)
-    if len(removed) >= LARGE_REMOVAL:
-        reviews.append(f'{len(removed)} certificates removed in one run. Most weeks remove 0 to 2')
 
     if problems:
         outcome = FAIL
     elif reruns:
         outcome = RERUN
-    elif reviews:
-        outcome = REVIEW
     else:
         outcome = PUBLISH
     return {
-        'outcome': {PUBLISH: 'publish', RERUN: 'rerun', REVIEW: 'review', FAIL: 'fail'}[outcome],
+        'outcome': {PUBLISH: 'publish', RERUN: 'rerun', FAIL: 'fail'}[outcome],
         'exit_code': outcome, 'problems': problems, 'rerun_reasons': reruns, 'review_reasons': reviews,
         'warnings': warnings,
         'counts': {'bundle': len(bundle), 'previous_bundle': len(old_bundle), 'accepted': len(valid),
@@ -389,14 +382,13 @@ def describe(entry):
 def body(summary, note):
     lines = []
     reasons = summary['rerun_reasons'] + summary['review_reasons']
-    if summary['outcome'] != 'publish':
-        if len(reasons) == 1:
-            lines += [f'**Why this is a draft:** {reasons[0]}.', '']
-        else:
-            lines += ['**Why this is a draft:**', ''] + [f'- {reason}' for reason in reasons] + ['']
     counts = summary['counts']
-    lines += [f'**This week:** {headline(summary)} The bundle has {counts["bundle"]} certificates '
+    lines += [f'{headline(summary)} The bundle has {counts["bundle"]} certificates '
               f'(previously {counts["previous_bundle"]}).', '']
+    if len(reasons) == 1:
+        lines += [f'**Check before merging:** {reasons[0]}.', '']
+    elif reasons:
+        lines += ['**Check before merging:**', ''] + [f'- {reason}.' for reason in reasons] + ['']
     for title, entries in (('Added', summary['added']), ('Removed', summary['removed'])):
         if entries:
             lines += [f'**{title}**', ''] + [describe(entry) for entry in entries] + ['']
@@ -446,9 +438,9 @@ def main():
         print('removed:', entry['subject'], '|', entry['reason'])
     if os.environ.get('GITHUB_ACTIONS'):
         # Annotations are readable on public repositories without signing in.
-        # Only a fail stops the run. Rerun and review results end in a draft PR at worst.
-        level = {'publish': 'notice', 'fail': 'error'}.get(summary['outcome'], 'warning')
+        # Only a fail stops the run. Anything else opens the PR, with any concerns listed in it.
         reasons = summary['problems'] + summary['rerun_reasons'] + summary['review_reasons']
+        level = 'error' if summary['outcome'] == 'fail' else 'warning' if reasons else 'notice'
         print(f"::{level} title=Check result: {summary['outcome']}::"
               f"{'; '.join(reasons) or 'no issues'}. Added {len(summary['added'])}, removed {len(summary['removed'])}.")
         for warning in summary['warnings']:

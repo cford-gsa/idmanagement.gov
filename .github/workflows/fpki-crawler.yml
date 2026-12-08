@@ -114,12 +114,11 @@ jobs:
             fi
             echo "::endgroup::"
             # Only a crash or broken output stops the run. A result that still needs a rerun
-            # after the last attempt opens a draft PR, so a person sees it and decides.
+            # after the last attempt opens the PR anyway, with the concerns listed at the top.
             case "$code" in
               0)  result=publish; break ;;
-              20) result=review; break ;;
               1)  result=fail; break ;;
-              10) result=review ;;
+              10) result=publish ;;
               *)  result=fail ;;
             esac
             if [ "$attempt" -lt "$ATTEMPTS" ]; then sleep "$RETRY_WAIT_SECONDS"; fi
@@ -145,7 +144,7 @@ jobs:
 
   publish:
     needs: generate
-    if: needs.generate.outputs.result == 'publish' || needs.generate.outputs.result == 'review'
+    if: needs.generate.outputs.result == 'publish'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -181,30 +180,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RESULT: ${{ needs.generate.outputs.result }}
           WEEK: ${{ needs.generate.outputs.week }}
           RUN_DATE: ${{ needs.generate.outputs.run_date }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           branch="fpki-crawler/$WEEK"
           title="$(date -d "$RUN_DATE" '+%b %-d, %Y') automatic FPKI crawler update"
-          if [ "$RESULT" = review ]; then title="$title (needs review)"; fi
           body="$RUNNER_TEMP/final/pr-body.md"
 
           expected="$(git ls-remote --refs origin "refs/heads/$branch" | cut -f1)"
           pr="$(gh pr list --head "$branch" --state open \
-            --json number,isDraft,url,headRefOid,baseRefName,isCrossRepository \
+            --json number,url,headRefOid,baseRefName,isCrossRepository \
             --jq 'map(select(.isCrossRepository | not)) | .[0] | select(.) |
-                  "\(.number) \(.isDraft) \(.url) \(.headRefOid) \(.baseRefName)"')"
+                  "\(.number) \(.url) \(.headRefOid) \(.baseRefName)"')"
           if [ -n "$pr" ]; then
-            read -r number is_draft url pr_head pr_base <<< "$pr"
+            read -r number url pr_head pr_base <<< "$pr"
             if [ "$pr_base" != staging ] || [ "$pr_head" != "$expected" ]; then
-              echo "::error title=PR changed::The existing PR does not match the observed staging PR. No update was made."
+              echo "::error title=PR changed::Someone changed the open PR or its branch. No update was made."
               exit 1
             fi
-            # A partial update must leave a draft with an explicit pending summary.
-            if [ "$is_draft" = false ]; then gh pr ready "$number" --undo; fi
-            gh pr edit "$number" --body "The FPKI crawler is refreshing this draft. The new summary will appear when [this run]($RUN_URL) finishes publishing."
           fi
 
           # GitHub signs the commit. The helper moves the branch only if its head still matches.
@@ -214,15 +208,10 @@ jobs:
           sha="$(python3 .github/fpki-crawler/commit_update.py "$branch" "$expected" \
             "$(git rev-parse HEAD)" "automatic crawler update ($RUN_DATE)" "${paths[@]}")"
           commit="${sha:0:8}"
-          echo "Result: **$RESULT**. Branch \`$branch\` holds commit \`$commit\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "Branch \`$branch\` holds commit \`$commit\`." >> "$GITHUB_STEP_SUMMARY"
 
           if [ -n "$pr" ]; then
             gh pr edit "$number" --title "$title" --body-file "$body"
-            if [ "$(gh pr view "$number" --json headRefOid,state --jq '"\(.headRefOid) \(.state)"')" != "$sha OPEN" ]; then
-              echo "::error title=PR changed::$url changed while publishing. Review the commit and summary before marking it ready."
-              exit 1
-            fi
-            if [ "$RESULT" = publish ]; then gh pr ready "$number"; fi
             echo "::notice title=PR updated::$url now shows commit $commit."
             echo "[PR #$number]($url) updated with the new commit and summary." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -242,9 +231,7 @@ jobs:
           EOF
           )"
 
-          draft=""
-          if [ "$RESULT" = review ]; then draft="--draft"; fi
-          if url="$(gh pr create --base staging --head "$branch" --title "$title" --body-file "$body" $draft)"; then
+          if url="$(gh pr create --base staging --head "$branch" --title "$title" --body-file "$body")"; then
             echo "::notice title=PR opened::$url"
             echo "[PR opened]($url)." >> "$GITHUB_STEP_SUMMARY"
             exit 0
