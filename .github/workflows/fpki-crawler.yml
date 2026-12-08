@@ -1,25 +1,13 @@
-# Runs the GSA FPKI crawler, checks the result, and pushes a branch that updates the same four
-# paths as the manual process. The weekly run opens the PR. A person reviews the PR and merges it.
+# Runs the GSA FPKI crawler, checks the result, and opens a PR that updates the same four paths
+# as the manual process. A person reviews the PR and merges it.
 name: FPKI crawler update
 
 on:
   # Mondays at 14:30 UTC (9:30 a.m. Eastern in winter, 10:30 a.m. in summer).
-  # A scheduled run opens the PR.
   schedule:
     - cron: '30 14 * * 1'
+  # Run workflow on the Actions tab does the same as the weekly run.
   workflow_dispatch:
-    inputs:
-      delivery:
-        description: >-
-          What to do with a good result. branch: push the update branch and show a link that
-          opens the PR. pr: push the branch and open the PR, as the weekly run does.
-          check-only: generate and check only.
-        type: choice
-        default: branch
-        options:
-          - branch
-          - pr
-          - check-only
 
 permissions: {}
 
@@ -157,9 +145,7 @@ jobs:
 
   publish:
     needs: generate
-    if: >-
-      (needs.generate.outputs.result == 'publish' || needs.generate.outputs.result == 'review') &&
-      inputs.delivery != 'check-only'
+    if: needs.generate.outputs.result == 'publish' || needs.generate.outputs.result == 'review'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -190,13 +176,11 @@ jobs:
           echo "$changed"
           [ -n "$changed" ] && [ -z "$(comm -23 <(echo "$changed") <(echo "$allowed"))" ]
 
-      - name: Commit, push the branch and open or link the PR
+      - name: Commit, push the branch and open or update the PR
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          # A scheduled run has no inputs, so it opens the PR.
-          DELIVERY: ${{ inputs.delivery || 'pr' }}
           RESULT: ${{ needs.generate.outputs.result }}
           WEEK: ${{ needs.generate.outputs.week }}
           RUN_DATE: ${{ needs.generate.outputs.run_date }}
@@ -214,11 +198,6 @@ jobs:
                   "\(.number) \(.isDraft) \(.url) \(.headRefOid) \(.baseRefName)"')"
           if [ -n "$pr" ]; then
             read -r number is_draft url pr_head pr_base <<< "$pr"
-            if [ "$DELIVERY" = branch ]; then
-              echo "::notice title=PR already open::Kept the branch for $url. Use pr delivery to update it with the new result."
-              echo "[PR #$number]($url) already exists. Its branch was kept. This run's result is in the generate job summary." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
             if [ "$pr_base" != staging ] || [ "$pr_head" != "$expected" ]; then
               echo "::error title=PR changed::The existing PR does not match the observed staging PR. No update was made."
               exit 1
@@ -249,8 +228,9 @@ jobs:
             exit 0
           fi
 
-          # The link opens GitHub's new PR page with the title and description filled in.
-          # A long summary is left out of the link, since very long URLs can fail.
+          # If GitHub refuses to open the PR, the run summary links to GitHub's new PR page with
+          # the title and description filled in. A long summary is left out, since very long
+          # URLs can fail.
           link="$(python3 - "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$branch" "$title" "$body" "$RUN_URL" <<'EOF'
           import sys, urllib.parse
           repo, branch, title, body_file, run_url = sys.argv[1:]
@@ -262,18 +242,13 @@ jobs:
           EOF
           )"
 
-          if [ "$DELIVERY" = pr ]; then
-            draft=""
-            if [ "$RESULT" = review ]; then draft="--draft"; fi
-            if url="$(gh pr create --base staging --head "$branch" --title "$title" --body-file "$body" $draft)"; then
-              echo "::notice title=PR opened::$url"
-              echo "[PR opened]($url)." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            echo "::error title=Could not open the PR::The branch is pushed. Open the PR with the link in the run summary. If the error says Actions may not create pull requests, the repository setting is off."
-            echo "Could not open the PR. [Open it here]($link): the title and description are filled in." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+          draft=""
+          if [ "$RESULT" = review ]; then draft="--draft"; fi
+          if url="$(gh pr create --base staging --head "$branch" --title "$title" --body-file "$body" $draft)"; then
+            echo "::notice title=PR opened::$url"
+            echo "[PR opened]($url)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-
-          echo "::notice title=Branch ready::$branch. Open the PR with the link in the run summary."
-          echo "**Next step:** [open the pull request]($link). The title and description are filled in. Check the files, then select **Create pull request**." >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Could not open the PR::The branch is pushed. Open the PR with the link in the run summary. If the error says Actions may not create pull requests, the repository setting is off."
+          echo "Could not open the PR. [Open it here]($link): the title and description are filled in." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
