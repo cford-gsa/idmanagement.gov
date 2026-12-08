@@ -369,8 +369,8 @@ def headline(summary):
 
 
 def describe(entry):
-    """One line per certificate: name, issuer, and the reason or expiry. The full details are in
-    the run's summary.json."""
+    """One line per certificate: name, issuer, and the reason or expiry. Fingerprints, serials
+    and keys are in the run's summary.json."""
     name = f"**{entry['name']}**"
     organization = entry['organization']
     if isinstance(organization, list):
@@ -383,7 +383,7 @@ def describe(entry):
             what = f"rejected by the crawler ({what[len('rejected: '):]})"
     else:
         what = f"valid until {entry['valid_to']}"
-    return f"- {name}, issued by {entry['issuer_name']}: {what}. SHA-1 `{entry['sha1']}`"
+    return f"- {name}, issued by {entry['issuer_name']}: {what}."
 
 
 def body(summary, note):
@@ -391,9 +391,9 @@ def body(summary, note):
     reasons = summary['rerun_reasons'] + summary['review_reasons']
     if summary['outcome'] != 'publish':
         if len(reasons) == 1:
-            lines += [f'**Needs review:** {reasons[0]}.', '']
+            lines += [f'**Why this is a draft:** {reasons[0]}.', '']
         else:
-            lines += ['**Needs review:**', ''] + [f'- {reason}' for reason in reasons] + ['']
+            lines += ['**Why this is a draft:**', ''] + [f'- {reason}' for reason in reasons] + ['']
     counts = summary['counts']
     lines += [f'**This week:** {headline(summary)} The bundle has {counts["bundle"]} certificates '
               f'(previously {counts["previous_bundle"]}).', '']
