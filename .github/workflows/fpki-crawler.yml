@@ -105,7 +105,7 @@ jobs:
               python site/.github/fpki-crawler/check_run.py "$out" site/_implement/tools \
                 --inventory "$out/accepted-certificates.json" \
                 --exclusions crawler/py-crawler/exclude_thumbprints.txt "${extra[@]}" \
-                --note "Crawler ${CRAWLER_REPOSITORY}@${CRAWLER_COMMIT:0:7}. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                --note "Crawler ${CRAWLER_REPOSITORY}@${CRAWLER_COMMIT:0:7}. [Workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
               code=$?
               set -e
             else
@@ -187,7 +187,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           branch="fpki-crawler/$WEEK"
-          title="automatic crawler update, $(date -d "$RUN_DATE" '+%b %-d, %Y')"
+          title="$(date -d "$RUN_DATE" '+%b %-d, %Y') automatic FPKI crawler update"
           if [ "$RESULT" = review ]; then title="$title (needs review)"; fi
           body="$RUNNER_TEMP/final/pr-body.md"
 

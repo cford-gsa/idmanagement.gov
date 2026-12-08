@@ -144,7 +144,11 @@ def short(name):
 
 def details(der, cert):
     public_key = cert.public_key
+    subject = cert.subject.native
     return {
+        'name': subject.get('common_name') or cert.subject.human_friendly,
+        'organization': subject.get('organization_name') or '',
+        'issuer_name': short_issuer(cert),
         'subject': cert.subject.human_friendly,
         'issuer': cert.issuer.human_friendly,
         'valid_from': str(cert.not_valid_before.date()),
@@ -235,7 +239,7 @@ class Revocations:
                 continue
             why = entry.crl_reason_value
             when = entry['revocation_date'].native.date()
-            return (f"revoked by {short_issuer(target)} on {when}"
+            return (f"revoked by the issuer on {when}"
                     + (f" ({why.native.replace('_', ' ')})" if why is not None else ''))
         return None
 
@@ -364,47 +368,45 @@ def headline(summary):
     return '; '.join(parts) + '.'
 
 
+def describe(entry):
+    """One line per certificate: name, issuer, and the reason or expiry. The full details are in
+    the run's summary.json."""
+    name = f"**{entry['name']}**"
+    organization = entry['organization']
+    if isinstance(organization, list):
+        organization = ', '.join(organization)
+    if organization and organization.lower() not in entry['name'].lower():
+        name += f' ({organization})'
+    if 'reason' in entry:
+        what = entry['reason']
+        if what.startswith('rejected: '):
+            what = f"rejected by the crawler ({what[len('rejected: '):]})"
+    else:
+        what = f"valid until {entry['valid_to']}"
+    return f"- {name}, issued by {entry['issuer_name']}: {what}. SHA-1 `{entry['sha1']}`"
+
+
 def body(summary, note):
     lines = []
+    reasons = summary['rerun_reasons'] + summary['review_reasons']
     if summary['outcome'] != 'publish':
-        lines += ['> **Needs review before merging.**', '']
-        lines += [f'> - {reason}' for reason in summary['rerun_reasons'] + summary['review_reasons']]
-        lines.append('')
+        if len(reasons) == 1:
+            lines += [f'**Needs review:** {reasons[0]}.', '']
+        else:
+            lines += ['**Needs review:**', ''] + [f'- {reason}' for reason in reasons] + ['']
     counts = summary['counts']
-    lines += [f'**This week:** {headline(summary)} The bundle has {counts["bundle"]} certificates, '
-              f'previously {counts["previous_bundle"]}.', '']
+    lines += [f'**This week:** {headline(summary)} The bundle has {counts["bundle"]} certificates '
+              f'(previously {counts["previous_bundle"]}).', '']
     for title, entries in (('Added', summary['added']), ('Removed', summary['removed'])):
-        lines.append(f'### {title} ({len(entries)})')
-        if not entries:
-            lines.append('None.')
-        for entry in entries:
-            lines.append(f'- **{entry["subject"]}**')
-            lines.append(f'  - Issuer: {entry["issuer"]}')
-            lines.append(f'  - Valid: {entry["valid_from"]} to {entry["valid_to"]}')
-            lines.append(f'  - Serial: `{entry["serial"]}`, SHA-1: `{entry["sha1"]}`')
-            lines.append(f'  - Key: {entry["key"]}, signature: {entry["signature"]}')
-            if 'reason' in entry:
-                lines.append(f'  - Reason: {entry["reason"]}')
-        lines.append('')
-    expiring = summary.get('expiring', [])
-    lines.append(f'### Expiring within {EXPIRING_DAYS} days ({len(expiring)})')
-    if not expiring:
-        lines.append('None.')
-    for entry in expiring:
-        when = 'today' if entry['days_left'] == 0 else f"in {entry['days_left']} days"
-        lines.append(f"- **{entry['subject']}**, issued by {entry['issuer']}: "
-                     f"expires {entry['valid_to']} ({when}). SHA-1: `{entry['sha1']}`")
-    lines.append('')
+        if entries:
+            lines += [f'**{title}**', ''] + [describe(entry) for entry in entries] + ['']
     if summary['left_out_by_exclusions']:
-        lines.append('Left out of the bundle by the exclusion list: '
-                     + '; '.join(summary['left_out_by_exclusions']) + '.')
-        lines.append('')
+        lines += ['Left out by the exclusion list: ' + '; '.join(summary['left_out_by_exclusions']) + '.', '']
     if summary.get('warnings'):
         lines += ['**Warnings:**', ''] + [f'- {w}' for w in summary['warnings']] + ['']
-    lines.append(f'Report: {counts["accepted"]} accepted, {counts["rejected"]} rejected. '
-                 f'Graph: {counts["graph_nodes"]} authorities, {counts["graph_edges"]} relationships.')
-    if note:
-        lines += ['', note]
+    footer = (f'{counts["accepted"]} accepted, {counts["rejected"]} rejected. Graph: {counts["graph_nodes"]} '
+              f'authorities, {counts["graph_edges"]} relationships.')
+    lines.append(f'<sub>{footer} {note}</sub>' if note else f'<sub>{footer}</sub>')
     return '\n'.join(lines) + '\n'
 
 
