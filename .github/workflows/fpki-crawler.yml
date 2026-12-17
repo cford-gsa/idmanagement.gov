@@ -21,7 +21,7 @@ run-name: Fork test ${{ inputs.scenario }}
 permissions: {}
 
 concurrency:
-  group: fpki-crawler
+  group: fpki-crawler-replay
   cancel-in-progress: false
 
 env:
@@ -52,9 +52,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TZ: America/New_York
         run: |
-          week=$(date +%G-W%V)
+          week=replay-2026-W50
           echo "week=$week" >> "$GITHUB_OUTPUT"
-          echo "run_date=$(date +%F)" >> "$GITHUB_OUTPUT"
+          echo "run_date=2026-12-08" >> "$GITHUB_OUTPUT"
           if [ "$SCENARIO" != recovery ]; then
             # A branch can exist after PR creation failed. Require the actual bot PR.
             url=$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:fpki-crawler/$week&base=staging&state=all" \
@@ -73,6 +73,7 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read
+      actions: read
     outputs:
       result: ${{ steps.crawl.outputs.result }}
       week: ${{ needs.plan.outputs.week }}
@@ -124,6 +125,15 @@ jobs:
       - name: Install locked Python dependencies
         run: pip install --require-hashes --no-deps -r automation/.github/fpki-crawler/requirements.txt
 
+      - name: Download the verified December 8 fork run
+        if: inputs.scenario == 'recovery'
+        uses: actions/download-artifact@v8
+        with:
+          name: crawler-run
+          path: ${{ runner.temp }}/replay
+          github-token: ${{ github.token }}
+          run-id: 48020879284
+
       - name: Crawl and check the result
         id: crawl
         env:
@@ -137,14 +147,30 @@ jobs:
           # The crawler is pinned, so changes there (such as to the exclusion list) only reach
           # this workflow when CRAWLER_COMMIT is updated. Say so in the PR when it falls behind.
           if [ "$SCENARIO" = skip ]; then exit 1; fi
-          if [ "$SCENARIO" = validation ]; then
-            echo 'import sys, pathlib, json' > automation/.github/fpki-crawler/check_run.py
-            echo 'pathlib.Path(sys.argv[1], "summary.json").write_text(json.dumps({"rerun_reasons":["Test only. Four certificates disappeared"]}))' >> automation/.github/fpki-crawler/check_run.py
-            echo 'sys.exit(10)' >> automation/.github/fpki-crawler/check_run.py
-            echo 'print("Simulated incomplete crawl")' > automation/.github/fpki-crawler/crawl.py
-          elif [ "$SCENARIO" != recovery ]; then
-            sed -i '/^    try:$/i\    def simulate_timeout():\n        request = requests.Request("GET", "http://crls.pki.state.gov/SIA/CertsIssuedByADRootCA.p7c").prepare()\n        raise requests.ConnectTimeout(request=request)\n    crawler.main = simulate_timeout' automation/.github/fpki-crawler/crawl.py
+          if [ "$SCENARIO" = recovery ]; then
+            tar -xzf "$RUNNER_TEMP/replay/crawler-run.tar.gz" -C "$RUNNER_TEMP/replay" final
           fi
+          # Fail the first download. For recovery, replay a previously checked full set on attempt two.
+          python - <<'PYTHON'
+          from pathlib import Path
+          p = Path('automation/.github/fpki-crawler/crawl.py')
+          s = p.read_text()
+          s += """
+          """
+          s = s.replace("        crawler.main()", """
+                  import shutil
+                  out = Path(os.environ['OUTPUT_DIR'])
+                  if out.name == 'attempt-2' and os.environ['SCENARIO'] == 'recovery':
+                      base = Path(os.environ['RUNNER_TEMP'], 'replay', 'final')
+                      for file in base.iterdir():
+                          if file.name in ('accepted-certificates.json', 'crawler-lastrun.json', 'fpki-certs.gexf', 'CACertificatesValidatingToFederalCommonPolicyG2.p7b'):
+                              shutil.copyfile(file, out / file.name)
+                  else:
+                      request = requests.Request('GET', 'http://crls.pki.state.gov/SIA/CertsIssuedByADRootCA.p7c').prepare()
+                      raise requests.ConnectTimeout(request=request)
+          """)
+          p.write_text(s)
+          PYTHON
           extra=()
           latest="$(git ls-remote "https://github.com/$CRAWLER_REPOSITORY" HEAD | cut -f1 || true)"
           if [ -n "$latest" ] && [ "$latest" != "$CRAWLER_COMMIT" ]; then
@@ -156,6 +182,7 @@ jobs:
             mkdir -p "$out"
             echo "::group::Attempt $attempt"
             started=$(date +%s)
+            date -u '+%Y-%m-%d %H:%M UTC' > "$out/started"
             if (cd crawler/py-crawler && set -o pipefail && PYTHONPATH="$PWD" OUTPUT_DIR="$out" \
                 timeout 30m python "$GITHUB_WORKSPACE/automation/.github/fpki-crawler/crawl.py" 2>&1 | tee "$out/console.log"); then
               echo "::notice title=Crawl finished::Attempt $attempt took $(( $(date +%s) - started )) seconds."
@@ -167,8 +194,9 @@ jobs:
               code=$?
               set -e
             else
-              echo "::error title=Crawler exited with an error::$(tail -n 8 "$out/console.log" 2>/dev/null | tr '\n' ' ' | cut -c1-900)"
-              code=crashed
+              code=$?
+              echo "$code" > "$out/crawler-exit"
+              echo "::warning title=Crawl stopped::Attempt $attempt exited with status $code. See the run summary."
             fi
             echo "::endgroup::"
             # A crash, broken output or unexplained removal always blocks the PR.
@@ -246,9 +274,10 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           branch="fpki-crawler/$WEEK"
-          title="$(date -d "$RUN_DATE" '+%b %-d, %Y') automatic FPKI crawler update"
+          title="[Fork replay only] December 8 crawler recovery test — do not merge"
           body="$RUNNER_TEMP/final/pr-body.md"
 
+          sed -i '1i**Test only. Replay of the December 8 fork run. Do not merge.**' "$body"
           expected="$(git ls-remote --refs origin "refs/heads/$branch" | cut -f1)"
           pr="$(gh pr list --head "$branch" --state open \
             --json number,url,headRefOid,baseRefName,isCrossRepository \
@@ -293,7 +322,7 @@ jobs:
           EOF
           )"
 
-          if url="$(gh pr create --base staging --head "$branch" --title "$title" --body-file "$body")"; then
+          if url="$(gh pr create --draft --base staging --head "$branch" --title "$title" --body-file "$body")"; then
             echo "::notice title=PR opened::$url"
             echo "[PR opened]($url)." >> "$GITHUB_STEP_SUMMARY"
             echo "url=$url" >> "$GITHUB_OUTPUT"
@@ -309,6 +338,7 @@ jobs:
     # download and validation failures the remaining slots before escalating.
     if: >-
       !cancelled() && needs.plan.result != 'skipped' &&
+      (github.event_name == 'schedule' || github.event.repository.has_issues) &&
       (needs.plan.result == 'failure' || needs.publish.result == 'failure' ||
        needs.publish.outputs.url != '' ||
        (needs.generate.result == 'failure' &&
