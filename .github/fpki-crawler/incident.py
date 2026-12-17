@@ -102,9 +102,9 @@ def report():
     action = steps.get(kind, 'Review the failed step in the workflow logs.')
     mention = env.get('MAINTAINER', '').strip().lstrip('@')
     owner = f'@{mention}' if re.fullmatch(r'[A-Za-z0-9-]+(?:/[A-Za-z0-9_-]+)?', mention) else ''
-    title = f'FPKI crawler update needs attention — week of {monday:%b %d, %Y}'
+    title = f'[Fork simulation] FPKI crawler update needs attention — week of {monday:%b %d, %Y}'
     body = f"""{MARKER}
-The weekly update did not finish. This workflow does not merge or publish changes to the website.
+This is a fork test. No agency action is needed. This workflow does not merge or publish changes to the website.
 
 ### What happened
 

@@ -11,6 +11,12 @@ on:
     - cron: '30 14 * * 2'
   # Run workflow on the Actions tab does the same as the weekly run.
   workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        options: [early, timeout, validation, checksum, skip, recovery]
+        required: true
+run-name: Fork test ${{ inputs.scenario }}
 
 permissions: {}
 
@@ -25,11 +31,12 @@ env:
   ROOT_SHA256: 5f9aecc24616b2191372600dd80f6dd320c8ca5a0ceb7f09c985ebf0696934fc
   # A run that needs a rerun waits RETRY_WAIT_SECONDS and crawls once more before failing.
   ATTEMPTS: '2'
-  RETRY_WAIT_SECONDS: '900'
+  RETRY_WAIT_SECONDS: '1'
+  SCENARIO: ${{ inputs.scenario }}
 
 jobs:
   plan:
-    if: github.event_name == 'workflow_dispatch' || github.repository == 'GSA/idmanagement.gov'
+    if: github.repository == 'cford-gsa/idmanagement.gov' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -48,7 +55,7 @@ jobs:
           week=$(date +%G-W%V)
           echo "week=$week" >> "$GITHUB_OUTPUT"
           echo "run_date=$(date +%F)" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+          if [ "$SCENARIO" != recovery ]; then
             # A branch can exist after PR creation failed. Require the actual bot PR.
             url=$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:fpki-crawler/$week&base=staging&state=all" \
               --jq '[.[] | select(.user.login == "github-actions[bot]" and (.state == "open" or .merged_at != null))][0].html_url // empty')
@@ -101,6 +108,7 @@ jobs:
       - name: Verify the root certificate and Java helper
         id: verify
         run: |
+          if [ "$SCENARIO" = checksum ]; then ROOT_SHA256=0000; fi
           echo "$JAR_SHA256  crawler/py-crawler/py_crawler/data/pathbuilder-1.2.jar" | sha256sum -c -
           echo "$ROOT_SHA256  crawler/py-crawler/py_crawler/data/fcpcag2.crt" | sha256sum -c -
 
@@ -128,6 +136,15 @@ jobs:
         run: |
           # The crawler is pinned, so changes there (such as to the exclusion list) only reach
           # this workflow when CRAWLER_COMMIT is updated. Say so in the PR when it falls behind.
+          if [ "$SCENARIO" = skip ]; then exit 1; fi
+          if [ "$SCENARIO" = validation ]; then
+            echo 'import sys, pathlib, json' > automation/.github/fpki-crawler/check_run.py
+            echo 'pathlib.Path(sys.argv[1], "summary.json").write_text(json.dumps({"rerun_reasons":["Test only. Four certificates disappeared"]}))' >> automation/.github/fpki-crawler/check_run.py
+            echo 'sys.exit(10)' >> automation/.github/fpki-crawler/check_run.py
+            echo 'print("Simulated incomplete crawl")' > automation/.github/fpki-crawler/crawl.py
+          elif [ "$SCENARIO" != recovery ]; then
+            sed -i '/^    try:$/i\    def simulate_timeout():\n        request = requests.Request("GET", "http://crls.pki.state.gov/SIA/CertsIssuedByADRootCA.p7c").prepare()\n        raise requests.ConnectTimeout(request=request)\n    crawler.main = simulate_timeout' automation/.github/fpki-crawler/crawl.py
+          fi
           extra=()
           latest="$(git ls-remote "https://github.com/$CRAWLER_REPOSITORY" HEAD | cut -f1 || true)"
           if [ -n "$latest" ] && [ "$latest" != "$CRAWLER_COMMIT" ]; then
@@ -295,8 +312,8 @@ jobs:
       (needs.plan.result == 'failure' || needs.publish.result == 'failure' ||
        needs.publish.outputs.url != '' ||
        (needs.generate.result == 'failure' &&
-        (needs.generate.outputs.crawl != 'failure' || github.event_name == 'workflow_dispatch' ||
-         github.event.schedule == '30 14 * * 2')))
+        (needs.generate.outputs.crawl != 'failure' || inputs.scenario == 'recovery' ||
+         inputs.scenario == 'timeout' || inputs.scenario == 'validation')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -314,5 +331,5 @@ jobs:
           PUBLISH: ${{ needs.publish.result }}
           FAILURE: ${{ needs.generate.outputs.failure }}
           VERIFY: ${{ needs.generate.outputs.verify }}
-          MAINTAINER: ${{ vars.FPKI_CRAWLER_MAINTAINER }}
+          MAINTAINER: ''
         run: python3 .github/fpki-crawler/incident.py reconcile
