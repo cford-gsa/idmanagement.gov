@@ -23,8 +23,9 @@ env:
   CRAWLER_COMMIT: a8b0eee3b8cb2709c4f67b083b144ba27f9683f6
   JAR_SHA256: 1c26d064e89c1b520213979b74145a75b2db040051d3e3a2397f2128986a2b36
   ROOT_SHA256: 5f9aecc24616b2191372600dd80f6dd320c8ca5a0ceb7f09c985ebf0696934fc
-  # A run that needs a rerun waits RETRY_WAIT_SECONDS and crawls once more before failing.
-  ATTEMPTS: '2'
+  # A run that needs a rerun waits RETRY_WAIT_SECONDS and crawls again before failing. An
+  # unexplained rejection is published only after two crawls agree, so allow for one bad crawl.
+  ATTEMPTS: '3'
   RETRY_WAIT_SECONDS: '900'
   # Asked to review each update, but not required to. Separate GitHub usernames with spaces.
   REVIEWERS: maxwellfunk dproudGSA
@@ -137,6 +138,7 @@ jobs:
           fi
           review_note="**Review:** only one of ${REVIEWERS// / or } needs to check this. Confirm that each removed certificate should be gone, because a bad crawl can drop one that returns later. If something looks wrong, [run the crawler again]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/fpki-crawler.yml) before merging: choose **Run workflow** on \`staging\`. A successful run in the same week updates this PR. A later run opens a new one."
           result=fail
+          earlier=()
           for attempt in $(seq 1 "$ATTEMPTS"); do
             out="$RUNNER_TEMP/attempt-$attempt"
             mkdir -p "$out"
@@ -149,7 +151,7 @@ jobs:
               set +e
               python automation/.github/fpki-crawler/check_run.py "$out" site/_implement/tools \
                 --inventory "$out/accepted-certificates.json" \
-                --exclusions crawler/py-crawler/exclude_thumbprints.txt "${extra[@]}" \
+                --exclusions crawler/py-crawler/exclude_thumbprints.txt "${extra[@]}" "${earlier[@]}" \
                 --review-note "$review_note" \
                 --note "Crawler ${CRAWLER_REPOSITORY}@${CRAWLER_COMMIT:0:7}. [Workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
               code=$?
@@ -160,11 +162,13 @@ jobs:
               echo "::warning title=Crawl stopped::Attempt $attempt exited with status $code. See the run summary."
             fi
             echo "::endgroup::"
-            # A crash, broken output or unexplained removal always blocks the PR.
+            # A crash, broken output or unexplained disappearance always blocks the PR. So does
+            # an unexplained rejection until a second attempt in this run rejects the same certificate.
             if [ "$code" = 0 ]; then
               result=publish
               break
             fi
+            if [ -f "$out/summary.json" ]; then earlier+=(--earlier "$out/summary.json"); fi
             if [ "$attempt" -lt "$ATTEMPTS" ]; then sleep "$RETRY_WAIT_SECONDS"; fi
           done
           echo "result=$result" >> "$GITHUB_OUTPUT"

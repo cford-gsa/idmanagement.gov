@@ -1,14 +1,16 @@
 """Check one crawler run against the published files, and write the PR summary.
 
 Usage: check_run.py RUN_DIR BASELINE_DIR [--exclusions FILE] [--inventory FILE] [--out DIR]
-                    [--note TEXT] [--review-note TEXT]
+                    [--earlier SUMMARY] [--note TEXT] [--review-note TEXT]
 
 RUN_DIR and BASELINE_DIR each hold the three crawler files. BASELINE_DIR is what the
 website publishes now. Writes summary.json and pr-body.md to --out (default RUN_DIR).
 
-A published certificate that is gone must be explained: it expired, the crawler rejected it,
-or its issuer's signed revocation list lists it. Unexplained removals ask for a rerun. Only a
-clean check allows a pull request. Review notes alone do not block publication.
+A published certificate that is gone must be explained: it expired, or its issuer's signed
+revocation list lists it. Unexplained removals ask for a rerun. The exception is a certificate
+the crawler rejects again after an earlier attempt in the same run (--earlier) rejected it. That
+removal is published with a note to check it, so a lasting rejection cannot block every update.
+Only a clean check allows a pull request. Review notes alone do not block publication.
 
 Exit codes: 0 publish, 10 rerun, 1 fail.
 """
@@ -246,7 +248,15 @@ def short_issuer(cert):
     return cert.issuer.native.get('common_name') or cert.issuer.human_friendly
 
 
-def check(run_dir, baseline_dir, exclusions_file=None, today=None, fetch=download, inventory_file=None):
+def rejected_earlier(summary_files):
+    """Certificates that earlier attempts in this run rejected without an explanation."""
+    summaries = [json.loads(Path(path).read_text()) for path in summary_files]
+    return {sha256 for summary in summaries if summary['outcome'] != 'fail'
+            for sha256 in summary['unexplained_rejections']}
+
+
+def check(run_dir, baseline_dir, exclusions_file=None, today=None, fetch=download, inventory_file=None,
+          earlier=frozenset()):
     today = today or datetime.now(timezone.utc).date()
     problems, reruns, reviews, warnings = [], [], [], []
     bundle, report, valid, bad, graph = load(run_dir)
@@ -279,24 +289,45 @@ def check(run_dir, baseline_dir, exclusions_file=None, today=None, fetch=downloa
     excluded = check_membership(bundle, old_bundle, valid, exclusions_file, inventory_file, problems)
     current_keys, bad_by_key = {key(r) for r in valid}, {key(r): r for r in bad}
     lost = [r for r in old_valid if key(r) in published_keys - current_keys]
-    vanished = []
+    vanished, rejected = [], {}
+    helper_keys = {key(r) for r in helper_failures}
     revocations = Revocations(old_bundle, fetch)
     for record in lost:
-        if published[key(record)].not_valid_after.date() < today:
+        cert = published[key(record)]
+        expires = cert.not_valid_after.date()
+        if expires < today:
             record['_why'] = 'expired'
+            continue
+        # A certificate its issuer has revoked is an expected removal. Any other
+        # disappearance may be a bad crawl, so it still counts toward a rerun.
+        revoked = revocations.reason(record)
+        if revoked:
+            record['_why'] = revoked
         elif key(record) in bad_by_key:
             result = bad_by_key[key(record)].get('pathbuilder-result') or {}
             record['_why'] = 'rejected: ' + str(result.get('details', bad_by_key[key(record)]['status']))
+            # The crawler gives the same details for a revoked certificate and for a path it
+            # could not check, so they do not explain a removal. A certificate on its last day
+            # needs no second look, and Java helper failures already ask for a rerun above.
+            if expires > today and key(record) not in helper_keys:
+                der = cert.dump()
+                rejected[fingerprints(der)[1]] = details(der, cert)
         else:
-            # A certificate its issuer has revoked is an expected removal. Any other
-            # disappearance may be a bad crawl, so it still counts toward a rerun.
-            revoked = revocations.reason(record)
-            if revoked:
-                record['_why'] = revoked
-            else:
-                record['_why'] = 'not found this run'
-                vanished.append(record)
+            record['_why'] = 'not found this run'
+            vanished.append(record)
     warnings += revocations.notes
+    unconfirmed = [entry for sha256, entry in rejected.items() if sha256 not in earlier]
+    if unconfirmed:
+        subject = ('1 published certificate was' if len(unconfirmed) == 1
+                   else f'{len(unconfirmed)} published certificates were')
+        reruns.append(f'{subject} newly rejected without expiring or being revoked, and a second crawl has not '
+                      'confirmed it: ' + '; '.join(entry['name'] for entry in unconfirmed))
+    for sha256, entry in rejected.items():
+        if sha256 in earlier:
+            reviews.append(f'The crawler rejected {entry["name"]}, issued by {entry["issuer_name"]}, more than once '
+                           f'in this run, but it is valid until {entry["valid_to"]} and was not found on its '
+                           "issuer's revocation list. It may return later. Find out why it is rejected "
+                           'before accepting the removal')
     if vanished:
         subject = '1 published certificate' if len(vanished) == 1 else f'{len(vanished)} published certificates'
         reruns.append(f'{subject} disappeared without expiring, being rejected or being revoked')
@@ -341,6 +372,7 @@ def check(run_dir, baseline_dir, exclusions_file=None, today=None, fetch=downloa
         'counts': {'bundle': len(bundle), 'previous_bundle': len(old_bundle), 'accepted': len(valid),
                    'rejected': len(bad), 'graph_nodes': len(nodes), 'graph_edges': len(edges)},
         'added': added, 'removed': removed, 'expiring': expiring,
+        'unexplained_rejections': sorted(rejected),
         'left_out_by_exclusions': [f'{short(r["subject"])} <- {short(r["issuer"])}'
                                   for sha, r in excluded.items() if sha not in bundle],
     }
@@ -411,6 +443,8 @@ def main():
     parser.add_argument('baseline_dir')
     parser.add_argument('--exclusions')
     parser.add_argument('--inventory', help='accepted certificate fingerprints from crawl.py')
+    parser.add_argument('--earlier', action='append', default=[],
+                        help='summary.json from an earlier attempt in the same run')
     parser.add_argument('--out')
     parser.add_argument('--note', default='')
     parser.add_argument('--review-note', default='', help='what reviewers should check, shown above the footer')
@@ -422,7 +456,7 @@ def main():
     try:
         summary = check(args.run_dir, args.baseline_dir, args.exclusions,
                         date.fromisoformat(args.today) if args.today else None,
-                        inventory_file=args.inventory)
+                        inventory_file=args.inventory, earlier=rejected_earlier(args.earlier))
     except RunError as error:
         summary = {'outcome': 'fail', 'exit_code': FAIL, 'problems': [str(error)]}
         (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
